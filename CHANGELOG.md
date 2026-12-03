@@ -2,6 +2,14 @@
 
 ## fsh-loupe 1.1.0 (unreleased)
 
+### Changed (2026-12-02: one debugging engine)
+
+- The adapter's stops, steps, breakpoint conditions and hit counts are parley-fsh-debug's `DebugSession`, the engine
+  Studio and fshdb use, instead of its own copy (new dependency: `parley-fsh-debug`). The Loupe breakpoints, their
+  ids, statuses and log messages stay the adapter's; `DebugSession` evaluates their conditions and counts their hits.
+- Step Over is by line, as in Studio and fshdb: the rest of the line's statements run, and the script stops at the first
+  statement on another line (Step Into still stops at each statement).
+
 ### Changed (2026-12-01: inherits parley-parent)
 
 - The pom inherits parley-parent (the groupId stays `us.bringardner`), so the license, developer, scm and the

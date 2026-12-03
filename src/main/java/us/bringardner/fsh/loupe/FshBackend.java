@@ -46,6 +46,8 @@ import us.bringardner.fsh.Console;
 import us.bringardner.fsh.ConsoleSignal;
 import us.bringardner.fsh.DebugContext;
 import us.bringardner.fsh.FshList;
+import us.bringardner.fsh.debug.Breakpoint;
+import us.bringardner.fsh.debug.DebugSession;
 import us.bringardner.fsh.ShellContext;
 import us.bringardner.fsh.ShellContext.LoopControl;
 import us.bringardner.fsh.exec.Executor;
@@ -160,13 +162,14 @@ public class FshBackend implements TargetBackend {
 
 	private final Object lock = new Object();
 	// guarded by lock
-	private boolean holding;
 	private boolean killed;
 	private boolean pauseRequested;
-	private String stepKind;
-	private int stepDepth;
-	private Ast.Node stepNode;
-	private boolean entryDone;
+	// started paused: the first stop is the entry stop
+	private boolean entryPending;
+	// the Loupe breakpoints that stop the script now (set as it stops, told with the stop)
+	private final List<String> hitIds = new ArrayList<>();
+	// one engine for the script (fsh-debug's, as Studio and fshdb use): stops, steps, conditions and hit counts
+	private volatile Engine engine;
 	private final Map<String,Object> handles = new LinkedHashMap<>();
 
 	// the script, set once by launch
@@ -176,7 +179,6 @@ public class FshBackend implements TargetBackend {
 	private volatile String[] mainLines;
 	private volatile ForgroundJob job;
 	private volatile Thread scriptThread;
-	private volatile boolean inCondition;
 	private volatile CompletableFuture<Void> launched;
 	// where the script is, while it is stopped (or about to run a command)
 	private volatile ShellContext currentCtx;
@@ -190,6 +192,8 @@ public class FshBackend implements TargetBackend {
 	private volatile DebugContext contextBefore;
 	// guarded by lock: the debugger has gone and the script runs on without it
 	private boolean detached;
+	// the engine's copies of the Loupe breakpoints (conditions and hit counts), by the breakpoint's id
+	private final Map<String,Mirror> mirrors = new java.util.concurrent.ConcurrentHashMap<>();
 
 	/** A backend that launches the script. */
 	public FshBackend() {
@@ -234,15 +238,13 @@ public class FshBackend implements TargetBackend {
 			}
 			this.target = target;
 			// (started paused: the first command is where it waits)
-			entryDone = !target.isStartPaused();
+			entryPending = target.isStartPaused();
 		}
 		console = attachedConsole;
 		scriptThread = attachedThread;
 		launched = new CompletableFuture<>();
-		Debug d = new Debug();
-		d.setCurrentState(DebugContext.RunState.Running);
 		contextBefore = attachedConsole.getDebugContext();
-		attachedConsole.setDebugContext(d);
+		attachedConsole.setDebugContext(newEngine(target.isStartPaused()));
 		if( !target.isStartPaused()) {
 			launched.complete(null);
 		}
@@ -304,12 +306,16 @@ public class FshBackend implements TargetBackend {
 				return;
 			}
 			detached = true;
-			holding = false;
 			pauseRequested = false;
-			stepKind = null;
 			lock.notifyAll();
 		}
 		attachedConsole.setDebugContext(contextBefore);
+		// (a script that is stopped runs on)
+		Engine e = engine;
+		if( e != null ) {
+			e.setActive(false);
+			e.setCurrentState(DebugContext.RunState.Running);
+		}
 	}
 
 	/**
@@ -419,7 +425,7 @@ public class FshBackend implements TargetBackend {
 		boolean startPaused = target.isStartPaused();
 		synchronized (lock) {
 			// (started paused: the first command is where it waits)
-			entryDone = !startPaused;
+			entryPending = startPaused;
 		}
 
 		String scriptName = name;
@@ -475,9 +481,7 @@ public class FshBackend implements TargetBackend {
 			} catch (us.bringardner.fsh.Invocation.Bad e) {
 				// (no words: nothing to be wrong)
 			}
-			Debug d = new Debug();
-			d.setCurrentState(DebugContext.RunState.Running);
-			c.setDebugContext(d);
+			c.setDebugContext(newEngine(target.isStartPaused()));
 			ShellContext sc = new ShellContext(c);
 			ForgroundJob j = new ForgroundJob(sc, code);
 			synchronized (lock) {
@@ -562,11 +566,91 @@ public class FshBackend implements TargetBackend {
 
 	// ---- fsh's side: called on the script's thread
 
-	private final class Debug extends DebugContext {
+	/** fsh-debug's engine, for this script: the stops are Loupe's (the breakpoint is the Loupe adapter's, by file and line). */
+	private Engine newEngine(boolean startPaused) {
+		Engine e = new Engine();
+		engine = e;
+		// (the engine's lines are the script's own, 1-based)
+		e.setFirstLine(1);
+		e.setActive(true);
+		if( startPaused ) {
+			// the first command is where it waits
+			e.suspend();
+		} else {
+			e.setCurrentState(DebugContext.RunState.Running);
+		}
+		return e;
+	}
+
+	/** The DebugSession's copy of a Loupe breakpoint: its condition and hit count, and which one it is. */
+	private static final class Mirror extends Breakpoint {
+		final String id;
+
+		Mirror(String id) {
+			this.id = id;
+			// (counts from zero: a new breakpoint has not been hit)
+			reset();
+		}
+	}
+
+	/** The engine's breakpoint for the Loupe one: the engine evaluates its condition and counts its hits. */
+	private Mirror mirrorOf(BreakpointTable.Entry e) {
+		Mirror m = mirrors.computeIfAbsent(e.getId(), Mirror::new);
+		String cond = e.getParams().getCondition();
+		boolean has = cond != null && !cond.isBlank();
+		m.setConditional(has);
+		m.setCondition(has ? cond : "");
+		Integer n = e.getParams().getHitCount();
+		m.setHitCount(n == null ? 0 : n);
+		m.setHitCount(n != null && n > 0);
+		return m;
+	}
+
+	private final class Engine extends DebugSession {
+
+		Engine() {
+			super(line -> null, new Listener() {
+				@Override
+				public void paused(int line, ShellContext ctx, Map<String,Object> variables) {
+					stopped(ctx);
+				}
+
+				@Override
+				public void statement(int line, String text) {
+					// (not told to a Loupe client)
+				}
+
+				@Override
+				public void conditionFailed(Breakpoint bp, int line, Exception error) {
+					Target t = target;
+					if( t != null ) {
+						t.output(OutputEvent.CONSOLE, "Breakpoint condition '"+bp.getCondition()+"': "+error.getMessage()+"\n");
+					}
+				}
+
+				@Override
+				public void resuming() {
+					// (the handler says the target is running)
+				}
+
+				@Override
+				public void terminateRequested() {
+					Target t = target;
+					if( t != null ) {
+						FshBackend.this.terminate(t);
+					}
+				}
+			});
+		}
+
+		private boolean notScriptThread() {
+			Thread t = scriptThread;
+			return t != null && Thread.currentThread() != t;
+		}
 
 		@Override
-		public synchronized void before(Ast.Node node, String source, ShellContext ctx) {
-			if( inCondition || Thread.currentThread() != scriptThread && scriptThread != null ) {
+		public void before(Ast.Node node, String source, ShellContext ctx) {
+			if( notScriptThread()) {
 				return;	// an evaluate's commands, or another thread's: not the script's
 			}
 			synchronized (lock) {
@@ -577,8 +661,8 @@ public class FshBackend implements TargetBackend {
 					throw new LoopControlException(LoopControl.Break, 100000);
 				}
 			}
-			currentNode = node;
 			currentCtx = ctx;
+			super.before(node, source, ctx);
 		}
 
 		@Override
@@ -587,108 +671,90 @@ public class FshBackend implements TargetBackend {
 			if( scriptThread == null ) {
 				scriptThread = me;
 			}
-			if( me != scriptThread || inCondition ) {
+			if( me != scriptThread ) {
 				return false;
 			}
-			stopIfNeeded(point.x, ctx);
-			return false;	// (fsh's own stop is not used: this backend waits itself)
+			synchronized (lock) {
+				if( detached ) {
+					return false;
+				}
+			}
+			return super.isBreakpoint(point, ctx);
+		}
+
+		/** The Loupe breakpoint on the line of the file the command is in. */
+		@Override
+		protected Breakpoint breakpointAt(int line, ShellContext ctx) {
+			Target t = target;
+			if( t == null ) {
+				return null;
+			}
+			String file = fileOf(ctx);
+			for(BreakpointTable.Entry e : t.getBreakpoints().list()) {
+				Location w = e.getWhere();
+				if( BreakpointStatus.VERIFIED.equals(e.getStatus()) && w != null && w.getLine() != null && w.getLine() == line
+						&& samePath(w.getSource() == null ? null : w.getSource().getPath(), file)) {
+					return mirrorOf(e);
+				}
+			}
+			return null;
+		}
+
+		/** The breakpoint's condition holds and its hit count is reached: a log message is printed and the script runs on. */
+		@Override
+		protected boolean breakpointHit(Breakpoint bp, int line, ShellContext ctx) {
+			Target t = target;
+			if( t == null || !(bp instanceof Mirror) ) {
+				return true;
+			}
+			String id = ((Mirror) bp).id;
+			BreakpointTable.Entry e = t.getBreakpoints().get(id);
+			String log = e == null ? null : e.getParams().getLogMessage();
+			if( log != null ) {
+				t.output(OutputEvent.CONSOLE, expand(ctx, log)+"\n");
+				return false;
+			}
+			synchronized (lock) {
+				hitIds.add(id);
+			}
+			return true;
 		}
 	}
 
-	private void stopIfNeeded(int line, ShellContext ctx) {
+	/** The script stopped (on its thread): the debugger is told why, and the script waits in fsh till it is told to go on. */
+	private void stopped(ShellContext ctx) {
 		Target t = target;
-		List<String> hit = new ArrayList<>();
-		String reason = null;
-		boolean entry = false;
+		if( t == null ) {
+			return;
+		}
+		// (the command the script stopped before; a breakpoint's condition has run commands of its own since it started)
+		currentNode = ctx.getLastNode();
+		String reason;
+		List<String> hit;
+		boolean entry;
 		synchronized (lock) {
 			if( detached ) {
 				return;
 			}
-			if( !entryDone ) {
-				entryDone = true;
-				entry = true;
-				holding = true;
-			}
-		}
-		if( entry ) {
-			announce(t, ctx, "entry", null);
-			launched.complete(null);
-			synchronized (lock) {
-				waitWhileHolding();
-			}
-		}
-		int depth = ctx.callFrames.size();
-		String file = fileOf(ctx);
-		BreakpointTable table = t.getBreakpoints();
-		for(BreakpointTable.Entry e : table.list()) {
-			Location w = e.getWhere();
-			if( !BreakpointStatus.VERIFIED.equals(e.getStatus()) || w == null || w.getLine() == null || w.getLine() != line
-					|| !samePath(w.getSource() == null ? null : w.getSource().getPath(), file)) {
-				continue;
-			}
-			String cond = e.getParams().getCondition();
-			if( cond != null && !cond.isBlank() && !conditionHolds(ctx, cond)) {
-				continue;
-			}
-			if( !table.hit(e.getId())) {
-				continue;
-			}
-			String log = e.getParams().getLogMessage();
-			if( log != null ) {
-				t.output(OutputEvent.CONSOLE, expand(ctx, log)+"\n");
-				continue;
-			}
-			hit.add(e.getId());
-		}
-		synchronized (lock) {
-			if( !hit.isEmpty()) {
+			hit = new ArrayList<>(hitIds);
+			hitIds.clear();
+			entry = entryPending;
+			entryPending = false;
+			if( entry ) {
+				reason = "entry";
+			} else if( !hit.isEmpty()) {
 				reason = "breakpoint";
 			} else if( pauseRequested ) {
 				reason = "pause";
-			} else if( stepKind != null && !entry ) {
-				// (a step asked for at the entry stop starts with this command: it is not where the step ends)
-				switch(stepKind) {
-				case StepKind.IN:
-					// (the next command to start is a new one)
-					reason = "step";
-					break;
-				case StepKind.OVER:
-					// back in the frame it started in, and not inside the command it stepped over
-					// (the next time round a loop is the same node, but not inside it)
-					reason = depth < stepDepth || depth == stepDepth && !inside(ctx, stepNode) ? "step" : null;
-					break;
-				case StepKind.OUT:
-					reason = depth < stepDepth ? "step" : null;
-					break;
-				default:
-					break;
-				}
+			} else {
+				reason = "step";
 			}
-			if( reason == null || detached ) {
-				return;
-			}
-			holding = true;
 			pauseRequested = false;
-			stepKind = null;
 		}
 		announce(t, ctx, reason, hit);
-		synchronized (lock) {
-			waitWhileHolding();
+		if( entry ) {
+			launched.complete(null);
 		}
-	}
-
-	private static boolean inside(ShellContext ctx, Ast.Node node) {
-		if( node == null ) {
-			return false;
-		}
-		// (the first is the command about to run: the same node again is a new run of it)
-		List<Ast.Node> stack = ctx.getNodeStack(Integer.MAX_VALUE);
-		for(int i=1; i < stack.size(); i++) {
-			if( stack.get(i) == node ) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	private void announce(Target t, ShellContext ctx, String reason, List<String> hit) {
@@ -703,39 +769,10 @@ public class FshBackend implements TargetBackend {
 				if( detached ) {
 					return;
 				}
-				holding = false;
 				killed = true;
 				lock.notifyAll();
 			}
 			throw new LoopControlException(LoopControl.Break, 100000);
-		}
-	}
-
-	// called with lock held
-	private void waitWhileHolding() {
-		while(holding && !killed) {
-			try {
-				lock.wait();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				killed = true;
-			}
-		}
-		if( killed ) {
-			throw new LoopControlException(LoopControl.Break, 100000);
-		}
-	}
-
-	/** True if the command (such as [ $i -gt 3 ]) succeeds; an error stops, as the IDE's does. */
-	private boolean conditionHolds(ShellContext ctx, String cond) {
-		inCondition = true;
-		try {
-			return Executor.test(ctx, cond);
-		} catch (IOException | RuntimeException e) {
-			target.output(OutputEvent.CONSOLE, "Breakpoint condition '"+cond+"': "+e.getMessage()+"\n");
-			return true;
-		} finally {
-			inCondition = false;
 		}
 	}
 
@@ -1102,10 +1139,9 @@ public class FshBackend implements TargetBackend {
 
 	@Override
 	public CompletableFuture<Void> resume(Target t) {
-		synchronized (lock) {
-			stepKind = null;
-			holding = false;
-			lock.notifyAll();
+		Engine e = engine;
+		if( e != null ) {
+			e.resume();
 		}
 		return done(null);
 	}
@@ -1115,22 +1151,30 @@ public class FshBackend implements TargetBackend {
 		if( p.getThread() != null && p.getThread() != 1 ) {
 			throw new LoupeException(LoupeException.INVALID_PARAMS, "No thread "+p.getThread());
 		}
-		ShellContext ctx = paused();
-		Ast.Node node = currentNode;
-		synchronized (lock) {
-			stepKind = p.getKind();
-			stepDepth = ctx.callFrames.size();
-			stepNode = node;
-			holding = false;
-			lock.notifyAll();
+		paused();
+		Engine e = engine;
+		switch(p.getKind()) {
+		case StepKind.IN:
+			e.stepInto();
+			break;
+		case StepKind.OUT:
+			e.stepToReturn();
+			break;
+		default:
+			e.stepOver();
+			break;
 		}
 		return done(null);
 	}
 
 	@Override
 	public CompletableFuture<Void> pause(Target t) {
+		Engine e = engine;
 		synchronized (lock) {
 			pauseRequested = true;
+		}
+		if( e != null ) {
+			e.suspend();
 		}
 		return done(null);
 	}
@@ -1142,6 +1186,11 @@ public class FshBackend implements TargetBackend {
 			killed = true;
 			lock.notifyAll();
 			j = job;
+		}
+		Engine e = engine;
+		if( e != null ) {
+			// (a stopped script is let go; its next command ends it)
+			e.setCurrentState(DebugContext.RunState.Terminate);
 		}
 		if( j != null ) {
 			j.handleSignal(ConsoleSignal.Kill);

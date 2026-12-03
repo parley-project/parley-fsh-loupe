@@ -305,4 +305,66 @@ public class TestFshBackend {
 		assertEquals(1, output.stream().filter(o -> o.equals("console: i is 1\n")).count(), output.toString());
 		assertEquals(1, output.stream().filter(o -> o.equals("console: i is 3\n")).count(), output.toString());
 	}
+
+	@Test
+	public void aHitCountStopsAtThatHitAndAfter() throws Exception {
+		launch(true);
+		next("targetState", "paused");
+		Map<String,Object> p = new LinkedHashMap<>();
+		p.put("id", "third");
+		p.put("where", Map.of("source", Map.of("path", "demo.fsh"), "line", 7));
+		p.put("hitCount", 2);
+		t1("addBreakpoint", p);
+		next("breakpointStatus", null);
+		t1("resume", Map.of());
+		next("targetState", "running");
+		Map<String,Object> stop = next("targetState", "paused");
+		assertEquals("breakpoint", stop.get("reason"));
+		assertEquals("1", variable("count").getV());
+		t1("resume", Map.of());
+		next("targetState", "running");
+		// (the hit after it stops too)
+		next("targetState", "paused");
+		assertEquals("3", variable("count").getV());
+		t1("resume", Map.of());
+		next("targetState", "terminated");
+	}
+
+	/** A breakpoint belongs to a file: the same line of a sourced file is not the main script's breakpoint. */
+	@Test
+	public void aBreakpointIsForItsFile() throws Exception {
+		java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("fsh-bp");
+		try {
+			java.nio.file.Path lib = dir.resolve("lib.fsh");
+			java.nio.file.Path main = dir.resolve("main.fsh");
+			java.nio.file.Files.writeString(lib, "p=1\nq=2\nr=3\ns=4\n");
+			java.nio.file.Files.writeString(main, "a=1\nb=2\n. "+lib+"\nc=3\nd=4\n");
+			call("launch", null, Map.of("target", "t1", "startPaused", true, "args", Map.of("script", main.toString())));
+			next("targetState", "paused");
+			// the main script's line 4 (c=3), and the sourced file's line 4 (s=4), which runs first
+			for(Object[] bp : new Object[][] {{"main4", main.toString()}, {"lib4", lib.toString()}}) {
+				Map<String,Object> p = new LinkedHashMap<>();
+				p.put("id", bp[0]);
+				p.put("where", Map.of("source", Map.of("path", bp[1]), "line", 4));
+				t1("addBreakpoint", p);
+				next("breakpointStatus", null);
+			}
+			t1("resume", Map.of());
+			next("targetState", "running");
+			Map<String,Object> stop = next("targetState", "paused");
+			assertEquals(List.of("lib4"), stop.get("breakpoints"));
+			assertEquals("lib.fsh", frames().getFrames().get(0).getSource().getName());
+			t1("resume", Map.of());
+			next("targetState", "running");
+			stop = next("targetState", "paused");
+			assertEquals(List.of("main4"), stop.get("breakpoints"));
+			assertEquals("main.fsh", frames().getFrames().get(0).getSource().getName());
+			t1("resume", Map.of());
+			next("targetState", "terminated");
+		} finally {
+			java.nio.file.Files.deleteIfExists(dir.resolve("lib.fsh"));
+			java.nio.file.Files.deleteIfExists(dir.resolve("main.fsh"));
+			java.nio.file.Files.deleteIfExists(dir);
+		}
+	}
 }
