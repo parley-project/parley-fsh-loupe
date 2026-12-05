@@ -1,5 +1,9 @@
 # fsh-loupe
 
+> **Retired (December 2026).** fsh-loupe is no longer developed or built, and fsh no longer has
+> `--wait-for-debugger`. Scripts are debugged with the Debug Adapter Protocol: [parley-fsh-dap](https://github.com/parley-project/parley-fsh-dap)
+> is the adapter and `fshdb --listen` serves it. This repository is kept for reference only; it is not in the Parley BOM or build.
+
 A [Loupe](../parley-loupe/PROTOCOL.md) debugging adapter for [fsh](../parley-fsh), the FileSource Shell.
 It runs a script under fsh's `DebugContext` (the hooks Fsh Studio uses) and answers Loupe
 requests, so Fsh Studio, or any editor that speaks the Debug Adapter Protocol (through
